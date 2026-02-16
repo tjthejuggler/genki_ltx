@@ -16,6 +16,7 @@ Usage:
 """
 
 import logging
+import queue
 import sys
 import asyncio
 import threading
@@ -73,7 +74,6 @@ class PolarData:
 
 
 class WorkerSignals(QObject):
-    polar_data = pyqtSignal(object)
     polar_hr = pyqtSignal(int)
     wave_status = pyqtSignal(bool, str)
     polar_status = pyqtSignal(bool, str)
@@ -121,7 +121,6 @@ class Dashboard(QMainWindow):
 
         self.ble = ble_thread
         self.signals = WorkerSignals()
-        self.signals.polar_data.connect(self._on_polar_data)
         self.signals.polar_hr.connect(self._on_polar_hr)
         self.signals.wave_status.connect(self._on_wave_status)
         self.signals.polar_status.connect(self._on_polar_status)
@@ -149,9 +148,13 @@ class Dashboard(QMainWindow):
         self._wave_timer.setInterval(20)  # poll at ~50 Hz
         self._wave_timer.timeout.connect(self._poll_wave_queue)
 
-        # Polar BLE task handles
+        # Polar: thread-safe queue + polling timer (same pattern as Wave)
+        self._polar_acc_queue: queue.Queue = queue.Queue()
         self._polar_future = None
         self._polar_stop = None
+        self._polar_timer = QTimer()
+        self._polar_timer.setInterval(20)  # poll at ~50 Hz
+        self._polar_timer.timeout.connect(self._poll_polar_queue)
 
     # ------------------------------------------------------------------ UI --
 
@@ -401,6 +404,7 @@ class Dashboard(QMainWindow):
         if self._polar_future and not self._polar_future.done():
             if self._polar_stop:
                 self.ble.loop.call_soon_threadsafe(self._polar_stop.set)
+            self._polar_timer.stop()
             self.polar_btn.setText("Connect Polar")
             self.polar_btn.setEnabled(False)
         else:
@@ -408,6 +412,7 @@ class Dashboard(QMainWindow):
             self._polar_future = self.ble.submit(self._run_polar(addr))
             self._polar_future.add_done_callback(self._polar_done)
             self.polar_btn.setText("Disconnect Polar")
+            self._polar_timer.start()
 
     async def _run_polar(self, address: str):
         """Wrapper that creates the stop event on the BLE loop."""
@@ -441,11 +446,17 @@ class Dashboard(QMainWindow):
             self.signals.polar_hr.emit(hr)
 
         def on_acc(samples: list[tuple[float, float, float]]):
+            """Push individual samples into the thread-safe queue."""
             now = time.time()
-            if samples:
-                last = samples[-1]
-                data = PolarData(timestamp=now, acc=last, hr=self._latest_hr)
-                self.signals.polar_data.emit(data)
+            if not samples:
+                return
+            n = len(samples)
+            interval = 1.0 / 25.0  # 40 ms between samples at 25 Hz
+            for i, (x, y, z) in enumerate(samples):
+                t = now - (n - 1 - i) * interval
+                self._polar_acc_queue.put(
+                    PolarData(timestamp=t, acc=(x, y, z), hr=self._latest_hr)
+                )
 
         callback = PolarH10Callback(on_hr_data=on_hr, on_acc_data=on_acc)
 
@@ -464,6 +475,7 @@ class Dashboard(QMainWindow):
 
     def _on_polar_finished(self):
         """Called on Qt thread when polar BLE task completes."""
+        self._polar_timer.stop()
         self.polar_btn.setEnabled(True)
         self.polar_btn.setText("Connect Polar")
 
@@ -475,14 +487,23 @@ class Dashboard(QMainWindow):
             "color: green" if connected else "color: red"
         )
 
-    def _on_polar_data(self, data: PolarData):
-        self.polar_ts.append(data.timestamp)
-        for i, val in enumerate(data.acc):
-            self.polar_acc[i].append(val)
-        self.polar_hr_buf.append(data.hr)
+    def _poll_polar_queue(self):
+        """Called by QTimer at ~50 Hz — drain the thread-safe queue and update plots."""
+        items = []
+        while True:
+            try:
+                items.append(self._polar_acc_queue.get_nowait())
+            except queue.Empty:
+                break
 
-        if not self.polar_ts:
+        if not items:
             return
+
+        for data in items:
+            self.polar_ts.append(data.timestamp)
+            for i, val in enumerate(data.acc):
+                self.polar_acc[i].append(val)
+            self.polar_hr_buf.append(data.hr)
 
         t = [x - self.polar_ts[0] for x in self.polar_ts]
         for i in range(3):
@@ -499,6 +520,7 @@ class Dashboard(QMainWindow):
         if self._wave_comm:
             self._wave_comm.cancel = True
         self._wave_timer.stop()
+        self._polar_timer.stop()
         if self._polar_stop:
             self.ble.loop.call_soon_threadsafe(self._polar_stop.set)
         super().closeEvent(event)

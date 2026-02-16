@@ -2,7 +2,7 @@
 
 A Python tool that streams real-time sensor data from a [Genki Wave](https://genkiinstruments.com/products/wave) ring (IMU) and a [Polar H10](https://www.polar.com/en/sensors/h10-heart-rate-sensor) chest strap (heart rate) over Bluetooth, displaying it in the terminal.
 
-**Last updated:** 2026-02-16T12:45Z
+**Last updated:** 2026-02-16T14:10Z
 
 ## Supported Devices
 
@@ -227,3 +227,9 @@ python dashboard.py
   # Wait 3 seconds, then run polar_live.py again
   ```
 - **Device connected to phone** — BLE devices usually allow only one connection. Disconnect from Polar Beat/Flow or turn off phone Bluetooth.
+
+## Changelog
+
+### 2026-02-16T14:13Z — Smooth Polar H10 accelerometer data
+- **Problem:** Polar H10 ACC data appeared in large chunks (~1 s intervals) on the dashboard plot. The Polar PMD protocol batches ~25 samples per BLE notification (~1 packet/second), but the dashboard was (a) only using the last sample from each batch and (b) updating the plot via a Qt signal that fired once per BLE notification — so the graph jumped forward ~1 second at a time.
+- **Fix:** Switched Polar ACC to the same **polling model** used by the Wave: the BLE `on_acc` callback pushes all individual samples (with interpolated 40 ms timestamps at 25 Hz) into a thread-safe `queue.Queue`. A `QTimer` (`_polar_timer`) polls this queue at ~50 Hz (every 20 ms) from the Qt thread, draining available samples and updating the plot. This produces smooth, continuous accelerometer traces instead of jerky 1-second jumps.
